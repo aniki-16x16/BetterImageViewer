@@ -1,4 +1,5 @@
 use crate::animation::exp_decay;
+use crate::checkerboard::paint_checkerboard;
 use crate::image_loader::{ThumbnailCommand, ThumbnailLoader, ThumbnailResult};
 use eframe::egui;
 use std::collections::HashMap;
@@ -318,6 +319,8 @@ impl ThumbnailList {
 
                                 let center_min = thumb_rect.center() - draw_size / 2.0;
                                 let draw_rect = egui::Rect::from_min_size(center_min, draw_size);
+
+                                paint_checkerboard(ui.painter(), draw_rect, ui.clip_rect(), 8.0);
 
                                 ui.painter().image(
                                     texture.id(),

@@ -130,10 +130,12 @@ impl ThumbnailLoader {
                                     &pixels,
                                 );
 
-                                let _ = tx_worker.send(ThumbnailResult::Success(path.clone(), color_image));
+                                let _ = tx_worker
+                                    .send(ThumbnailResult::Success(path.clone(), color_image));
                             }
                             Err(err) => {
-                                let _ = tx_worker.send(ThumbnailResult::Error(path.clone(), err.to_string()));
+                                let _ = tx_worker
+                                    .send(ThumbnailResult::Error(path.clone(), err.to_string()));
                             }
                         }
                         ctx.request_repaint();

@@ -2,6 +2,7 @@
 
 mod animation;
 mod app;
+mod checkerboard;
 mod config;
 mod image_loader;
 mod thumbnail_list;
