@@ -1,1 +1,7 @@
-/target
+/build/
+/build-*/
+/out/
+/.cache/
+compile_commands.json
+.vs/
+*.user
