@@ -13,7 +13,12 @@ public:
     Renderer& operator=(const Renderer&) = delete;
 
     bool Initialize(HWND hwnd, UINT dpi);
+    void StartAsyncHardwareInit();
     void Shutdown();
+
+    // Hot-swaps from the instant-startup WARP device to the asynchronously initialized
+    // Hardware D3D11 device without dropping a frame.
+    bool UpgradeToHardwareDevice();
 
     bool Resize(UINT pixelWidth, UINT pixelHeight);
     void SetDpi(UINT dpi);
@@ -56,16 +61,24 @@ public:
     UINT PixelHeight() const { return pixelHeight_; }
     bool IsReady() const { return d2dContext_ != nullptr && swapChain_ != nullptr; }
     bool IsUsingDirectComposition() const { return usingDComp_; }
+    bool IsUsingWarp() const { return isWarp_; }
     bool WasDeviceRecreated() const { return deviceRecreatedFlag_; }
     void ClearDeviceRecreatedFlag() { deviceRecreatedFlag_ = false; }
 
 private:
-    bool CreateDeviceResources();
-    bool CreateSwapChainResources();
+    bool InitDirectCompositionHost();
+    bool AdoptD3DDevice(
+        ComPtr<ID3D11Device> device,
+        ComPtr<ID3D11DeviceContext> context,
+        bool isWarp,
+        bool deferDCompCommit);
+    bool CreateSwapChainForCurrentDevice(bool deferDCompCommit);
+    bool RecoverFromDeviceLoss();
     bool BindBackBuffer();
     bool CreateTextFormats();
     bool CreateCheckerboardResources();
-    void ReleaseDeviceResources();
+    void JoinAsyncHardwareInit();
+    void ReleaseDeviceResources(bool releaseDCompHost);
 
     HWND hwnd_ = nullptr;
     float dpi_ = 96.0f;
@@ -73,10 +86,17 @@ private:
     UINT pixelHeight_ = 1;
     uint32_t maxBitmapDim_ = 16384;
     bool usingDComp_ = false;
+    bool isWarp_ = false;
+    bool pendingDCompSwap_ = false;
     bool deviceRecreatedFlag_ = false;
 
     ComPtr<ID2D1Factory1> d2dFactory_;
     ComPtr<IDWriteFactory> dwriteFactory_;
+
+    // Device-independent DirectComposition visual tree (created in <0.5 ms via nullptr device)
+    ComPtr<IDCompositionDevice> dcompDevice_;
+    ComPtr<IDCompositionTarget> dcompTarget_;
+    ComPtr<IDCompositionVisual> dcompVisual_;
 
     ComPtr<ID3D11Device> d3dDevice_;
     ComPtr<ID3D11DeviceContext> d3dContext_;
@@ -85,9 +105,7 @@ private:
     ComPtr<ID2D1DeviceContext> d2dContext_;
 
     ComPtr<IDXGISwapChain1> swapChain_;
-    ComPtr<IDCompositionDevice> dcompDevice_;
-    ComPtr<IDCompositionTarget> dcompTarget_;
-    ComPtr<IDCompositionVisual> dcompVisual_;
+    ComPtr<IDXGISwapChain1> retiredSwapChain_; // Held alive until first HW frame is presented & committed
 
     ComPtr<ID2D1SolidColorBrush> sharedBrush_;
     ComPtr<ID2D1BitmapBrush1> checkerLightBrush_;
@@ -98,6 +116,13 @@ private:
     ComPtr<IDWriteTextFormat> textSmall_;
     ComPtr<IDWriteTextFormat> textTitle_;
     ComPtr<IDWriteTextFormat> textMono_;
+
+    // Background Hardware D3D11 initialization state
+    std::atomic<bool> shuttingDown_{false};
+    std::mutex hwMutex_;
+    ComPtr<ID3D11Device> pendingHwDevice_;
+    ComPtr<ID3D11DeviceContext> pendingHwContext_;
+    std::thread hwInitThread_;
 };
 
 } // namespace biv

@@ -41,6 +41,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr UINT WM_APP_IMAGE_READY = WM_APP + 1;
 constexpr UINT WM_APP_THUMB_READY = WM_APP + 2;
+constexpr UINT WM_APP_GPU_READY   = WM_APP + 3;
 
 enum class BackdropMode : int {
     Checkerboard = 0,

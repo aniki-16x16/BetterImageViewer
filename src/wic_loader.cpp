@@ -1,4 +1,5 @@
 #include "wic_loader.h"
+#include <unordered_set>
 
 namespace biv {
 
@@ -19,7 +20,7 @@ bool CheckBufferHasAlpha(const uint8_t* pixels, size_t byteCount) {
     return (mask & 0xFF000000u) != 0xFF000000u;
 }
 
-std::wstring ContainerGuidToName(const GUID& guid) {
+std::wstring QueryDecoderFormatName(IWICBitmapDecoder* decoder, const GUID& guid) {
     if (guid == GUID_ContainerFormatJpeg) return L"JPEG";
     if (guid == GUID_ContainerFormatPng) return L"PNG";
     if (guid == GUID_ContainerFormatGif) return L"GIF";
@@ -30,13 +31,35 @@ std::wstring ContainerGuidToName(const GUID& guid) {
 #ifdef GUID_ContainerFormatWebp
     if (guid == GUID_ContainerFormatWebp) return L"WebP";
 #endif
-    // Common WIC GUIDs for WebP, HEIF, AVIF, RAW on Windows 10/11
     static const GUID kGuidWebp = {0xe094b0e2, 0x67f2, 0x45b3, {0xb0, 0xea, 0x11, 0x53, 0x37, 0xca, 0x7c, 0xf3}};
     static const GUID kGuidHeif = {0xe1e62521, 0x6787, 0x405b, {0xa3, 0x39, 0x50, 0x07, 0x15, 0xb5, 0x76, 0x3f}};
     static const GUID kGuidRaw  = {0xfe99ce60, 0xf19c, 0x433c, {0xa3, 0xae, 0x00, 0xac, 0xef, 0xa9, 0xca, 0x21}};
     if (guid == kGuidWebp) return L"WebP";
     if (guid == kGuidHeif) return L"HEIF/AVIF";
     if (guid == kGuidRaw)  return L"RAW";
+
+    if (decoder) {
+        ComPtr<IWICBitmapDecoderInfo> info;
+        if (SUCCEEDED(decoder->GetDecoderInfo(&info)) && info) {
+            UINT cch = 0;
+            if (SUCCEEDED(info->GetFriendlyName(0, nullptr, &cch)) && cch > 0 && cch < 256) {
+                std::wstring name(cch, L'\0');
+                if (SUCCEEDED(info->GetFriendlyName(cch, name.data(), &cch))) {
+                    while (!name.empty() && name.back() == L'\0') name.pop_back();
+                    const std::wstring prefix = L"Microsoft ";
+                    if (name.rfind(prefix, 0) == 0) {
+                        name.erase(0, prefix.size());
+                    }
+                    const std::wstring suffix = L" Decoder";
+                    if (name.size() > suffix.size() &&
+                        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                        name.erase(name.size() - suffix.size());
+                    }
+                    if (!name.empty()) return name;
+                }
+            }
+        }
+    }
     return L"Image";
 }
 
@@ -297,29 +320,96 @@ ComPtr<IWICImagingFactory> CreateWicFactory() {
     return factory;
 }
 
+const std::unordered_set<std::wstring>& GetBuiltinExtensionSet() {
+    static const std::unordered_set<std::wstring> kBuiltin = {
+        L".jpg", L".jpeg", L".jpe", L".jfif", L".exif",
+        L".png", L".apng",
+        L".gif",
+        L".bmp", L".dib", L".rle",
+        L".webp",
+        L".ico", L".icon", L".cur",
+        L".tif", L".tiff",
+        L".jxr", L".wdp", L".hdp",
+        L".heic", L".heif", L".hif", L".heics", L".heifs", L".avci", L".avcs",
+        L".avif", L".avifs",
+        L".jxl",
+        L".dds",
+        L".dng", L".cr2", L".cr3", L".crw", L".nef", L".nrw",
+        L".arw", L".srf", L".sr2", L".raf", L".orf", L".ori",
+        L".rw2", L".raw", L".rwl", L".pef", L".srw", L".3fr",
+        L".fff", L".iiq", L".erf", L".mef", L".mos", L".mrw",
+        L".kdc", L".dcr", L".x3f", L".bay", L".cap", L".dcs",
+        L".drf", L".eip", L".k25", L".ptx", L".pxn"
+    };
+    return kBuiltin;
+}
+
+const std::unordered_set<std::wstring>& GetDynamicExtensionSet() {
+    static const std::unordered_set<std::wstring> kSet = []() {
+        std::unordered_set<std::wstring> exts = GetBuiltinExtensionSet();
+
+        // Dynamically merge any additional third-party WIC decoder extensions installed on the system
+        ComPtr<IWICImagingFactory> factory = CreateWicFactory();
+        if (factory) {
+            ComPtr<IEnumUnknown> enumerator;
+            if (SUCCEEDED(factory->CreateComponentEnumerator(WICDecoder, WICComponentEnumerateDefault, &enumerator)) && enumerator) {
+                ComPtr<IUnknown> unk;
+                ULONG fetched = 0;
+                while (enumerator->Next(1, &unk, &fetched) == S_OK && fetched == 1) {
+                    ComPtr<IWICBitmapCodecInfo> info;
+                    if (SUCCEEDED(unk.As(&info)) && info) {
+                        UINT cch = 0;
+                        if (SUCCEEDED(info->GetFileExtensions(0, nullptr, &cch)) && cch > 0 && cch < 2048) {
+                            std::wstring list(cch, L'\0');
+                            if (SUCCEEDED(info->GetFileExtensions(cch, list.data(), &cch))) {
+                                while (!list.empty() && list.back() == L'\0') list.pop_back();
+                                size_t start = 0;
+                                while (start < list.size()) {
+                                    size_t comma = list.find(L',', start);
+                                    std::wstring token = (comma == std::wstring::npos)
+                                        ? list.substr(start)
+                                        : list.substr(start, comma - start);
+                                    for (auto& ch : token) ch = static_cast<wchar_t>(std::towlower(ch));
+                                    if (!token.empty() && token[0] == L'.') {
+                                        exts.insert(std::move(token));
+                                    }
+                                    if (comma == std::wstring::npos) break;
+                                    start = comma + 1;
+                                }
+                            }
+                        }
+                    }
+                    unk.Reset();
+                }
+            }
+        }
+        return exts;
+    }();
+    return kSet;
+}
+
 bool IsSupportedImageExtension(const std::filesystem::path& path) {
     if (!path.has_extension()) return false;
     std::wstring ext = path.extension().wstring();
     for (auto& ch : ext) {
         ch = static_cast<wchar_t>(std::towlower(ch));
     }
-    static constexpr std::wstring_view kExts[] = {
-        L".jpg", L".jpeg", L".jpe", L".jfif",
-        L".png", L".apng",
-        L".gif",
-        L".bmp", L".dib",
-        L".webp",
-        L".ico", L".cur",
-        L".tif", L".tiff",
-        L".jxr", L".wdp", L".hdp",
-        L".heic", L".heif", L".avif",
-        L".dds",
-        L".dng", L".cr2", L".nef", L".arw", L".orf", L".rw2"
-    };
-    for (auto e : kExts) {
-        if (ext == e) return true;
+    // Zero-overhead O(1) lookup on cold start without touching COM/AppX registry
+    const auto& builtin = GetBuiltinExtensionSet();
+    return builtin.find(ext) != builtin.end();
+}
+
+std::wstring GetSupportedDialogFilterPattern() {
+    const auto& exts = GetDynamicExtensionSet();
+    std::vector<std::wstring> sorted(exts.begin(), exts.end());
+    std::sort(sorted.begin(), sorted.end());
+    std::wstring pattern;
+    for (size_t i = 0; i < sorted.size(); ++i) {
+        if (i > 0) pattern += L';';
+        pattern += L'*';
+        pattern += sorted[i];
     }
-    return false;
+    return pattern;
 }
 
 DecodedImage DecodeImageWic(
@@ -368,7 +458,7 @@ DecodedImage DecodeImageWic(
 
     GUID containerGuid{};
     if (SUCCEEDED(decoder->GetContainerFormat(&containerGuid))) {
-        result.formatName = ContainerGuidToName(containerGuid);
+        result.formatName = QueryDecoderFormatName(decoder.Get(), containerGuid);
     }
 
     UINT frameCount = 0;

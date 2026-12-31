@@ -58,6 +58,9 @@ bool CopyImageToClipboard(IWICImagingFactory* factory, HWND hwnd, const std::fil
 // Check whether a file extension is a candidate image file supported by WIC / installed codecs
 bool IsSupportedImageExtension(const std::filesystem::path& path);
 
+// Build semicolon-separated wildcard pattern (e.g. "*.jpg;*.png;*.jxl;...") for IFileOpenDialog
+std::wstring GetSupportedDialogFilterPattern();
+
 // Preemptive single-worker background image loader:
 // Prioritizes the active image immediately (dropping stale intermediate requests when
 // the user rapidly navigates through a folder) and optionally preloads an adjacent image.

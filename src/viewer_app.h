@@ -18,7 +18,12 @@ struct PathHash {
 
 struct GpuFrame {
     ComPtr<ID2D1Bitmap1> bitmap;
+    uint32_t width = 0;
+    uint32_t height = 0;
     uint32_t delayMs = 100;
+    // Retained ONLY during the initial ~1s WARP instant-startup window so the frame
+    // can be seamlessly migrated to the Hardware GPU without re-decoding from disk.
+    std::vector<uint8_t> warpBackupPixels;
 };
 
 struct CachedImage {
@@ -42,6 +47,7 @@ struct CachedThumb {
     uint32_t height = 0;
     bool hasTransparency = false;
     bool failed = false;
+    std::vector<uint8_t> warpBackupPixels;
 };
 
 enum class ToolbarButtonId : int {
@@ -94,6 +100,7 @@ private:
     void ScheduleImageRequests();
     void ProcessCompletedImages();
     void ProcessCompletedThumbnails();
+    void OnHardwareGpuReady();
     bool UploadToCache(DecodedImage&& decoded);
     void EnforceImageCacheBudget();
     void EvictNonCurrentImages();

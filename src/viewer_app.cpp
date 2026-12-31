@@ -110,17 +110,11 @@ bool ViewerApp::Create(
     DragAcceptFiles(hwnd_, TRUE);
 
     // Kick off asynchronous WIC image decoding on a second CPU core IN PARALLEL
-    // with D3D11/Direct2D GPU initialization so cold-launching an image overlaps both!
+    // with instant WARP Direct2D initialization (~14 ms)!
     if (initialPath && !initialPath->empty()) {
         EnsureImageLoader();
         OpenPath(*initialPath);
     }
-
-    int showCmd = config_.isMaximized
-        ? SW_SHOWMAXIMIZED
-        : ((nCmdShow == SW_HIDE || nCmdShow == SW_MINIMIZE || nCmdShow == SW_SHOWMINIMIZED) ? SW_SHOWNORMAL : nCmdShow);
-    ShowWindow(hwnd_, showCmd);
-    UpdateWindow(hwnd_);
 
     UINT dpi = GetWindowDpiSafe(hwnd_);
     if (!renderer_.Initialize(hwnd_, dpi)) {
@@ -135,6 +129,17 @@ bool ViewerApp::Create(
     WakeHud();
     ProcessCompletedImages();
     TickAndRender();
+
+    int showCmd = config_.isMaximized
+        ? SW_SHOWMAXIMIZED
+        : ((nCmdShow == SW_HIDE || nCmdShow == SW_MINIMIZE || nCmdShow == SW_SHOWMINIMIZED) ? SW_SHOWNORMAL : nCmdShow);
+    ShowWindow(hwnd_, showCmd);
+    UpdateWindow(hwnd_);
+    TickAndRender();
+
+    // Launch background Hardware GPU warm-up AFTER the window and first UI frame are already
+    // visible on screen, avoiding Windows LoaderLock contention during ShowWindow!
+    renderer_.StartAsyncHardwareInit();
 
     return true;
 }
@@ -321,6 +326,11 @@ LRESULT ViewerApp::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_THUMB_READY: {
             ProcessCompletedThumbnails();
             TickAndRender();
+            return 0;
+        }
+
+        case WM_APP_GPU_READY: {
+            OnHardwareGpuReady();
             return 0;
         }
 
@@ -1001,16 +1011,27 @@ bool ViewerApp::UploadToCache(DecodedImage&& decoded) {
     entry.formatName = std::move(decoded.formatName);
     entry.lastUsedTick = ++lruClock_;
 
+    const bool keepWarpBackup = renderer_.IsUsingWarp();
     entry.frames.reserve(decoded.frames.size());
     for (auto& df : decoded.frames) {
         auto bmp = renderer_.UploadBitmap(df.width, df.height, df.pixels.data());
-        // Immediately release CPU pixel buffer right after GPU upload!
-        std::vector<uint8_t>().swap(df.pixels);
         if (!bmp) {
+            std::vector<uint8_t>().swap(df.pixels);
             return false;
         }
         entry.gpuBytes += static_cast<uint64_t>(df.width) * static_cast<uint64_t>(df.height) * 4ULL;
-        entry.frames.push_back(GpuFrame{std::move(bmp), df.delayMs});
+        GpuFrame gf;
+        gf.bitmap = std::move(bmp);
+        gf.width = df.width;
+        gf.height = df.height;
+        gf.delayMs = df.delayMs;
+        if (keepWarpBackup) {
+            gf.warpBackupPixels = std::move(df.pixels);
+        } else {
+            // Immediately release CPU pixel buffer right after Hardware GPU upload!
+            std::vector<uint8_t>().swap(df.pixels);
+        }
+        entry.frames.push_back(std::move(gf));
     }
 
     auto existing = imageCache_.find(entry.path);
@@ -1026,7 +1047,7 @@ bool ViewerApp::UploadToCache(DecodedImage&& decoded) {
 
     // Reclaim D3D/DXGI driver temporary linear-to-tiled upload staging buffers immediately
     // for large images (>= 8 MB) so unified-memory GPUs don't hold double working set!
-    if (uploadedBytes >= 8ULL * 1024ULL * 1024ULL) {
+    if (uploadedBytes >= 8ULL * 1024ULL * 1024ULL && !renderer_.IsUsingWarp()) {
         renderer_.TrimMemory();
     }
     return true;
@@ -1137,6 +1158,7 @@ void ViewerApp::UpdateLazyThumbnails() {
 void ViewerApp::ProcessCompletedThumbnails() {
     if (!thumbLoader_) return;
     auto thumbs = thumbLoader_->DrainCompleted();
+    const bool keepWarpBackup = renderer_.IsUsingWarp();
     for (auto& t : thumbs) {
         if (t.folderGeneration != folderGeneration_) {
             continue;
@@ -1144,7 +1166,11 @@ void ViewerApp::ProcessCompletedThumbnails() {
         CachedThumb ct;
         if (t.success && !t.pixels.empty()) {
             ct.bitmap = renderer_.UploadBitmap(t.width, t.height, t.pixels.data());
-            std::vector<uint8_t>().swap(t.pixels);
+            if (keepWarpBackup && ct.bitmap) {
+                ct.warpBackupPixels = std::move(t.pixels);
+            } else {
+                std::vector<uint8_t>().swap(t.pixels);
+            }
             ct.width = t.width;
             ct.height = t.height;
             ct.hasTransparency = t.hasTransparency;
@@ -1154,6 +1180,78 @@ void ViewerApp::ProcessCompletedThumbnails() {
         }
         thumbCache_[t.path] = std::move(ct);
     }
+}
+
+void ViewerApp::OnHardwareGpuReady() {
+    if (!renderer_.UpgradeToHardwareDevice()) {
+        return;
+    }
+
+    if (imageLoader_) {
+        imageLoader_->SetMaxTextureDimension(renderer_.MaxBitmapDimension());
+    }
+
+    // Seamlessly migrate any WARP bitmaps uploaded during the first second onto the Hardware GPU
+    // and immediately free all temporary CPU backup buffers!
+    bool needReloadCurrent = false;
+    for (auto it = imageCache_.begin(); it != imageCache_.end();) {
+        bool ok = true;
+        for (auto& gf : it->second.frames) {
+            gf.bitmap.Reset();
+            if (!gf.warpBackupPixels.empty()) {
+                gf.bitmap = renderer_.UploadBitmap(gf.width, gf.height, gf.warpBackupPixels.data());
+                std::vector<uint8_t>().swap(gf.warpBackupPixels);
+            }
+            if (!gf.bitmap) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            if (it->first == currentPath_) {
+                needReloadCurrent = true;
+            }
+            cachedImageBytes_ -= it->second.gpuBytes;
+            it = imageCache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (clipboardImage_) {
+        for (auto& gf : clipboardImage_->frames) {
+            gf.bitmap.Reset();
+            if (!gf.warpBackupPixels.empty()) {
+                gf.bitmap = renderer_.UploadBitmap(gf.width, gf.height, gf.warpBackupPixels.data());
+                std::vector<uint8_t>().swap(gf.warpBackupPixels);
+            }
+        }
+    }
+
+    for (auto it = thumbCache_.begin(); it != thumbCache_.end();) {
+        if (!it->second.failed) {
+            it->second.bitmap.Reset();
+            if (!it->second.warpBackupPixels.empty()) {
+                it->second.bitmap = renderer_.UploadBitmap(
+                    it->second.width,
+                    it->second.height,
+                    it->second.warpBackupPixels.data());
+                std::vector<uint8_t>().swap(it->second.warpBackupPixels);
+            }
+            if (!it->second.bitmap) {
+                it = thumbCache_.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+
+    if (needReloadCurrent && !currentPath_.empty()) {
+        ScheduleImageRequests();
+    }
+
+    // Render and present first Hardware frame, triggering atomic DirectComposition visual commit
+    // and releasing retired WARP resources & staging buffers!
+    TickAndRender();
 }
 
 void ViewerApp::UpdateWindowTitle() {
@@ -1223,8 +1321,9 @@ void ViewerApp::ShowOpenFileDialog() {
         CLSCTX_INPROC_SERVER,
         IID_PPV_ARGS(&dialog));
     if (SUCCEEDED(hr) && dialog) {
+        std::wstring dynamicPattern = GetSupportedDialogFilterPattern();
         const COMDLG_FILTERSPEC filters[] = {
-            {L"所有支持的图片", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.gif;*.webp;*.bmp;*.dib;*.ico;*.tif;*.tiff;*.heic;*.heif;*.avif;*.jxr;*.wdp;*.dds"},
+            {L"所有支持的图片", dynamicPattern.c_str()},
             {L"所有文件 (*.*)", L"*.*"},
         };
         dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -1277,8 +1376,8 @@ void ViewerApp::PasteFromClipboard() {
 
     auto& df = decodedOpt->frames[0];
     auto bmp = renderer_.UploadBitmap(df.width, df.height, df.pixels.data());
-    std::vector<uint8_t>().swap(df.pixels);
     if (!bmp) {
+        std::vector<uint8_t>().swap(df.pixels);
         ShowToast(L"上传剪贴板图片失败");
         return;
     }
@@ -1293,7 +1392,17 @@ void ViewerApp::PasteFromClipboard() {
     ci.gpuBytes = static_cast<uint64_t>(df.width) * df.height * 4ULL;
     ci.hasTransparency = decodedOpt->hasTransparency;
     ci.formatName = decodedOpt->formatName;
-    ci.frames.push_back(GpuFrame{std::move(bmp), 0});
+    GpuFrame gf;
+    gf.bitmap = std::move(bmp);
+    gf.width = df.width;
+    gf.height = df.height;
+    gf.delayMs = 0;
+    if (renderer_.IsUsingWarp()) {
+        gf.warpBackupPixels = std::move(df.pixels);
+    } else {
+        std::vector<uint8_t>().swap(df.pixels);
+    }
+    ci.frames.push_back(std::move(gf));
 
     KillTimer(hwnd_, kTimerGifFrame);
     clipboardImage_ = std::move(ci);
@@ -2130,7 +2239,8 @@ void ViewerApp::RenderInfoOverlay(D2D1_SIZE_F /*vp*/, const CachedImage* img) {
     }
 
     lines += std::wstring(L"管线: D3D11 + D2D1.1 + ") +
-             (renderer_.IsUsingDirectComposition() ? L"DirectComposition Flip\n" : L"DXGI HWND SwapChain\n");
+             (renderer_.IsUsingDirectComposition() ? L"DComp Flip" : L"HWND SwapChain") +
+             (renderer_.IsUsingWarp() ? L" (WARP 极速预热)\n" : L" (HW GPU)\n");
 
     wchar_t memBuf[160]{};
     std::swprintf(
